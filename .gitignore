@@ -1,7 +1,7 @@
 .terraform/
 *.tfstate
 *.tfstate.*
-
+*.pem
 terraform.tfvars
 crash.log
 crash.*.log
