@@ -1,0 +1,97 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: policies-ui
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: opserapol-ui
+  namespace: policies-ui
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opserapol-ui
+  namespace: policies-ui
+  labels:
+    app: opserapol-ui
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: opserapol-ui
+  template:
+    metadata:
+      labels:
+        app: opserapol-ui
+    spec:
+      serviceAccountName: opserapol-ui
+      automountServiceAccountToken: false
+      nodeSelector:
+        opserapol-ui-image: "true"
+      containers:
+        - name: ui
+          image: docker.io/library/opserapol-ui:local
+          imagePullPolicy: Never
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: PORT
+              value: "3000"
+            - name: HOSTNAME
+              value: 0.0.0.0
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 30
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opserapol-ui
+  namespace: policies-ui
+spec:
+  selector:
+    app: opserapol-ui
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: opserapol-ui
+  namespace: policies-ui
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-dns01
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - policies.karimocp.website
+      secretName: opserapol-ui-tls
+  rules:
+    - host: policies.karimocp.website
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: opserapol-ui
+                port:
+                  number: 80

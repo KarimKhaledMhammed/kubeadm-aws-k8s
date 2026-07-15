@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+set -euxo pipefail
+
+exec > >(tee -a /var/log/kubeadm-control-plane-bootstrap.log) 2>&1
+
+AWS_REGION="${aws_region}"
+CLUSTER_NAME="${cluster_name}"
+JOIN_PARAMETER_NAME="${join_parameter_name}"
+POD_CIDR="${pod_cidr}"
+SERVICE_CIDR="${service_cidr}"
+CALICO_VERSION="${calico_version}"
+CERT_MANAGER_VERSION="${cert_manager_version}"
+INGRESS_NGINX_VERSION="${ingress_nginx_version}"
+INGRESS_HTTP_NODE_PORT="${ingress_http_node_port}"
+INGRESS_HTTPS_NODE_PORT="${ingress_https_node_port}"
+
+install_prereqs() {
+  dnf update -y
+  dnf install -y containerd awscli iproute-tc conntrack-tools socat ebtables ethtool tar gzip
+
+  swapoff -a || true
+  sed -i.bak '/ swap / s/^/#/' /etc/fstab || true
+
+  cat >/etc/modules-load.d/k8s.conf <<'EOF'
+overlay
+br_netfilter
+EOF
+  modprobe overlay
+  modprobe br_netfilter
+
+  cat >/etc/sysctl.d/99-kubernetes-cri.conf <<'EOF'
+net.bridge.bridge-nf-call-iptables  = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward                 = 1
+EOF
+  sysctl --system
+
+  mkdir -p /etc/containerd
+  containerd config default >/etc/containerd/config.toml
+  sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+  systemctl enable --now containerd
+
+  K8S_STABLE=$(curl -fsSL https://dl.k8s.io/release/stable.txt)
+  K8S_MINOR=$(echo "$K8S_STABLE" | sed -E 's/^v([0-9]+)\.([0-9]+)\..*/v\1.\2/')
+
+  cat >/etc/yum.repos.d/kubernetes.repo <<EOF
+[kubernetes]
+name=Kubernetes
+baseurl=https://pkgs.k8s.io/core:/stable:/$K8S_MINOR/rpm/
+enabled=1
+gpgcheck=1
+gpgkey=https://pkgs.k8s.io/core:/stable:/$K8S_MINOR/rpm/repodata/repomd.xml.key
+exclude=kubelet kubeadm kubectl cri-tools kubernetes-cni
+EOF
+
+  dnf install -y kubelet kubeadm kubectl --disableexcludes=kubernetes
+  systemctl enable --now kubelet
+
+  mkdir -p /etc/crictl.yaml.d
+  cat >/etc/crictl.yaml <<'EOF'
+runtime-endpoint: unix:///run/containerd/containerd.sock
+image-endpoint: unix:///run/containerd/containerd.sock
+timeout: 10
+debug: false
+EOF
+}
+
+local_ipv4() {
+  TOKEN=$(curl -fsS -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+  curl -fsS -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/local-ipv4
+}
+
+init_cluster() {
+  LOCAL_IPV4=$(local_ipv4)
+
+  if [ ! -f /etc/kubernetes/admin.conf ]; then
+    kubeadm init \
+      --apiserver-advertise-address="$LOCAL_IPV4" \
+      --pod-network-cidr="$POD_CIDR" \
+      --service-cidr="$SERVICE_CIDR" \
+      --cri-socket=unix:///run/containerd/containerd.sock
+  fi
+
+  mkdir -p /root/.kube /home/ec2-user/.kube
+  cp -f /etc/kubernetes/admin.conf /root/.kube/config
+  cp -f /etc/kubernetes/admin.conf /home/ec2-user/.kube/config
+  chown -R ec2-user:ec2-user /home/ec2-user/.kube
+  export KUBECONFIG=/etc/kubernetes/admin.conf
+
+  JOIN_COMMAND=$(kubeadm token create --ttl 2h --print-join-command)
+  aws ssm put-parameter \
+    --region "$AWS_REGION" \
+    --name "$JOIN_PARAMETER_NAME" \
+    --type SecureString \
+    --value "$JOIN_COMMAND" \
+    --overwrite
+  aws ssm add-tags-to-resource \
+    --region "$AWS_REGION" \
+    --resource-type Parameter \
+    --resource-id "$JOIN_PARAMETER_NAME" \
+    --tags Key=Project,Value="$CLUSTER_NAME" || true
+}
+
+install_calico() {
+  mkdir -p /opt/k8s-manifests
+  echo '${calico_custom_resources}' | base64 -d >/opt/k8s-manifests/calico-custom-resources.yaml
+
+  kubectl apply -f "https://raw.githubusercontent.com/projectcalico/calico/$CALICO_VERSION/manifests/tigera-operator.yaml"
+  kubectl wait --for=condition=Available -n tigera-operator deployment/tigera-operator --timeout=300s
+  kubectl apply -f /opt/k8s-manifests/calico-custom-resources.yaml
+  kubectl wait --for=condition=Available -n calico-system deployment/calico-kube-controllers --timeout=600s || true
+}
+
+install_ingress_nginx() {
+  kubectl apply -f "https://raw.githubusercontent.com/kubernetes/ingress-nginx/$INGRESS_NGINX_VERSION/deploy/static/provider/baremetal/deploy.yaml"
+  kubectl -n ingress-nginx patch svc ingress-nginx-controller --type merge -p "{\"spec\":{\"type\":\"NodePort\",\"ports\":[{\"name\":\"http\",\"port\":80,\"protocol\":\"TCP\",\"targetPort\":\"http\",\"nodePort\":$INGRESS_HTTP_NODE_PORT},{\"name\":\"https\",\"port\":443,\"protocol\":\"TCP\",\"targetPort\":\"https\",\"nodePort\":$INGRESS_HTTPS_NODE_PORT}]}}"
+  kubectl wait --namespace ingress-nginx --for=condition=available deployment/ingress-nginx-controller --timeout=600s || true
+}
+
+install_cert_manager_and_sample() {
+  mkdir -p /opt/k8s-manifests
+  echo '${clusterissuer_manifest}' | base64 -d >/opt/k8s-manifests/clusterissuer.yaml
+  echo '${sample_app_manifest}' | base64 -d >/opt/k8s-manifests/sample-app.yaml
+
+  kubectl apply -f "https://github.com/cert-manager/cert-manager/releases/download/$CERT_MANAGER_VERSION/cert-manager.yaml"
+  kubectl wait --namespace cert-manager --for=condition=available deployment/cert-manager --timeout=600s
+  kubectl wait --namespace cert-manager --for=condition=available deployment/cert-manager-webhook --timeout=600s
+  kubectl wait --namespace cert-manager --for=condition=available deployment/cert-manager-cainjector --timeout=600s
+
+  kubectl apply -f /opt/k8s-manifests/clusterissuer.yaml
+  kubectl apply -f /opt/k8s-manifests/sample-app.yaml
+}
+
+install_prereqs
+init_cluster
+install_calico
+install_ingress_nginx
+install_cert_manager_and_sample
+
+echo "Control-plane bootstrap complete"
